@@ -20,7 +20,16 @@ export {
   detectDoubleBottom,
   detectFlatBase,
 } from './patterns';
-export type { OhlcvRow, ScreenerRow, SyncResult } from './store';
+export type {
+  ContinuousFuturesRow,
+  DerivativesRead,
+  DerivativesSyncOptionsResult,
+  DerivativesSyncResult,
+  DerivativesSyncSourceResult,
+  OhlcvRow,
+  ScreenerRow,
+  SyncResult,
+} from './store';
 export { MarketDataStore } from './store';
 export { NSE_NIFTY50 } from './symbols';
 export {

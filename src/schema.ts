@@ -281,6 +281,149 @@ export const SQL_CREATE_SOURCE_SWITCHES = `
   ) STRICT;
 `;
 
+// Derivatives data layer (plan derivatives-data-capture.md "Database Tables").
+export const SQL_CREATE_DERIVATIVES_FUTURES_DAILY = `
+  CREATE TABLE IF NOT EXISTS derivatives_futures_daily (
+    trade_date      TEXT NOT NULL,
+    underlying      TEXT NOT NULL,
+    expiry_date     TEXT NOT NULL,
+    contract_month  TEXT NOT NULL,          -- near | next | far
+
+    open REAL, high REAL, low REAL, close REAL,
+    settlement_price REAL,
+    volume INTEGER,
+    turnover REAL,
+    open_interest INTEGER,
+    oi_change INTEGER,
+    lot_size INTEGER,
+
+    spot_close REAL,
+    basis_points REAL,
+    basis_pct REAL,
+
+    source TEXT NOT NULL,
+    source_ref TEXT,
+    fetched_at TEXT NOT NULL,
+    quality_flag TEXT NOT NULL DEFAULT 'final',
+
+    PRIMARY KEY (trade_date, underlying, expiry_date)
+  ) STRICT;
+`;
+
+export const SQL_CREATE_DERIVATIVES_FUTURES_INDEX = `
+  CREATE INDEX IF NOT EXISTS idx_fut_underlying_date
+      ON derivatives_futures_daily (underlying, trade_date);
+`;
+
+export const SQL_CREATE_DERIVATIVES_PARTICIPANT_OI_DAILY = `
+  CREATE TABLE IF NOT EXISTS derivatives_participant_oi_daily (
+    trade_date        TEXT NOT NULL,
+    participant_type  TEXT NOT NULL,        -- FII | DII | PRO | CLIENT
+    instrument_bucket TEXT NOT NULL,        -- INDEX_FUTURES | INDEX_CALLS | INDEX_PUTS
+                                            -- | STOCK_FUTURES | STOCK_CALLS | STOCK_PUTS
+    long_contracts  INTEGER,
+    short_contracts INTEGER,
+    net_contracts   INTEGER,
+    long_short_ratio REAL,
+
+    source TEXT NOT NULL,
+    source_ref TEXT,
+    fetched_at TEXT NOT NULL,
+    quality_flag TEXT NOT NULL DEFAULT 'final',
+
+    PRIMARY KEY (trade_date, participant_type, instrument_bucket)
+  ) STRICT;
+`;
+
+// Phase 2 options rows (plan table 3). Retention is deliberately partial: the
+// store keeps only the nearest TWO expiries per underlying, strikes within
+// ±10% of spot (see MarketDataStore.upsertDerivativesOptions). The daily
+// option summary is computed from the FULL chain in memory at ingest time;
+// reproducibility comes from the cached raw bhavcopy files (re-running the
+// options sync recomputes identical rows), NOT from this table.
+export const SQL_CREATE_DERIVATIVES_OPTIONS_DAILY = `
+  CREATE TABLE IF NOT EXISTS derivatives_options_daily (
+    trade_date   TEXT NOT NULL,
+    underlying   TEXT NOT NULL,
+    expiry_date  TEXT NOT NULL,
+    strike       REAL NOT NULL,
+    option_type  TEXT NOT NULL,             -- CE | PE
+
+    close REAL,
+    settlement_price REAL,
+    volume INTEGER,
+    open_interest INTEGER,
+    oi_change INTEGER,
+    implied_volatility REAL,                -- computed by us (Black-76), nullable
+    parser_version TEXT,
+
+    source TEXT NOT NULL,
+    source_ref TEXT,
+    fetched_at TEXT NOT NULL,
+    quality_flag TEXT NOT NULL DEFAULT 'final',
+
+    PRIMARY KEY (trade_date, underlying, expiry_date, strike, option_type)
+  ) STRICT;
+`;
+
+export const SQL_CREATE_DERIVATIVES_MARKET_SUMMARY_DAILY = `
+  CREATE TABLE IF NOT EXISTS derivatives_market_summary_daily (
+    trade_date TEXT NOT NULL,
+    underlying TEXT NOT NULL,
+
+    futures_price_change_pct REAL,
+    futures_oi_change_pct REAL,
+    futures_positioning_state TEXT,         -- long_buildup | short_buildup
+                                            -- | short_covering | long_unwinding
+    positioning_state_basis TEXT,           -- single | combined (expiry-week rule)
+    futures_basis_points REAL,
+    futures_basis_pct REAL,
+    days_to_expiry INTEGER,
+    expiry_week INTEGER,                    -- 0/1
+
+    -- Phase 2 (options), NULL until then:
+    pcr_oi_near REAL,
+    pcr_oi_all REAL,
+    pcr_volume REAL,
+    atm_iv REAL,
+    atm_iv_change REAL,
+    highest_call_oi_strike REAL,
+    highest_put_oi_strike REAL,
+    largest_fresh_call_oi_strike REAL,
+    largest_fresh_put_oi_strike REAL,
+    max_pain REAL,
+
+    notes TEXT,
+
+    PRIMARY KEY (trade_date, underlying)
+  ) STRICT;
+`;
+
+export const SQL_CREATE_DERIVATIVES_PARTICIPANT_SUMMARY_DAILY = `
+  CREATE TABLE IF NOT EXISTS derivatives_participant_summary_daily (
+    trade_date TEXT PRIMARY KEY,
+
+    fii_index_fut_net INTEGER,
+    fii_index_fut_ls_ratio REAL,
+    fii_index_fut_net_chg_1d INTEGER,
+    fii_index_fut_net_chg_5d INTEGER,
+    fii_index_fut_net_chg_20d INTEGER,
+    fii_net_notional_cr REAL,               -- lot-size-normalized, formula in code
+    fii_net_exposure_pctile_1y REAL,        -- percentile of fii_net_notional_cr
+
+    fii_index_opt_net_calls INTEGER,        -- call long − call short
+    fii_index_opt_net_puts INTEGER,
+
+    client_index_fut_net INTEGER,           -- retail, contrarian context
+    pro_index_fut_net INTEGER,
+
+    positioning_bias TEXT,                  -- supportive | neutral | opposed
+    squeeze_risk TEXT,                      -- none | short_squeeze | long_squeeze
+    confidence TEXT,
+    notes TEXT
+  ) STRICT;
+`;
+
 export const SQL_CREATE_BULK_BLOCK_DEALS_INDEXES = `
   CREATE INDEX IF NOT EXISTS idx_bbd_date   ON bulk_block_deals (date);
   CREATE INDEX IF NOT EXISTS idx_bbd_symbol ON bulk_block_deals (symbol);
@@ -509,6 +652,40 @@ export function migrate(db: Database): void {
   db.exec(SQL_CREATE_BULK_BLOCK_DEALS);
   db.exec(SQL_CREATE_BULK_BLOCK_DEALS_INDEXES);
 
+  // Derivatives data layer (Phases 1 + 2)
+  db.exec(SQL_CREATE_DERIVATIVES_FUTURES_DAILY);
+  db.exec(SQL_CREATE_DERIVATIVES_FUTURES_INDEX);
+  db.exec(SQL_CREATE_DERIVATIVES_PARTICIPANT_OI_DAILY);
+  db.exec(SQL_CREATE_DERIVATIVES_OPTIONS_DAILY);
+  db.exec(SQL_CREATE_DERIVATIVES_MARKET_SUMMARY_DAILY);
+  db.exec(SQL_CREATE_DERIVATIVES_PARTICIPANT_SUMMARY_DAILY);
+
+  // Phase 2 option-summary columns, via addColumnIfNotExists so fresh installs
+  // and pre-Phase-2 DBs converge on the same shape.
+  addColumnIfNotExists(
+    db,
+    'derivatives_market_summary_daily',
+    'call_unwinding_above_spot',
+    'INTEGER',
+  );
+  addColumnIfNotExists(
+    db,
+    'derivatives_market_summary_daily',
+    'put_unwinding_below_spot',
+    'INTEGER',
+  );
+
+  // Phase 3 columns: rollover tracking + trailing percentile extensions.
+  addColumnIfNotExists(db, 'derivatives_market_summary_daily', 'rollover_pct', 'REAL');
+  addColumnIfNotExists(db, 'derivatives_market_summary_daily', 'atm_iv_pctile_1y', 'REAL');
+  addColumnIfNotExists(db, 'derivatives_market_summary_daily', 'pcr_oi_all_pctile_1y', 'REAL');
+  addColumnIfNotExists(
+    db,
+    'derivatives_participant_summary_daily',
+    'fii_net_exposure_pctile_2y',
+    'REAL',
+  );
+
   // New columns on instruments
   addColumnIfNotExists(db, 'instruments', 'industry', 'TEXT');
   addColumnIfNotExists(db, 'instruments', 'market_cap_band', 'TEXT');
@@ -573,6 +750,116 @@ export interface FiiDiiDbRow {
   dii_buy: number;
   dii_sell: number;
   dii_net: number;
+}
+
+export interface DerivativesFuturesDbRow {
+  trade_date: string;
+  underlying: string;
+  expiry_date: string;
+  contract_month: string;
+  open: number | null;
+  high: number | null;
+  low: number | null;
+  close: number | null;
+  settlement_price: number | null;
+  volume: number | null;
+  turnover: number | null;
+  open_interest: number | null;
+  oi_change: number | null;
+  lot_size: number | null;
+  spot_close: number | null;
+  basis_points: number | null;
+  basis_pct: number | null;
+  source: string;
+  source_ref: string | null;
+  fetched_at: string;
+  quality_flag: string;
+}
+
+export interface DerivativesParticipantOiDbRow {
+  trade_date: string;
+  participant_type: string;
+  instrument_bucket: string;
+  long_contracts: number | null;
+  short_contracts: number | null;
+  net_contracts: number | null;
+  long_short_ratio: number | null;
+  source: string;
+  source_ref: string | null;
+  fetched_at: string;
+  quality_flag: string;
+}
+
+export interface DerivativesOptionsDbRow {
+  trade_date: string;
+  underlying: string;
+  expiry_date: string;
+  strike: number;
+  option_type: string;
+  close: number | null;
+  settlement_price: number | null;
+  volume: number | null;
+  open_interest: number | null;
+  oi_change: number | null;
+  implied_volatility: number | null;
+  parser_version: string | null;
+  source: string;
+  source_ref: string | null;
+  fetched_at: string;
+  quality_flag: string;
+}
+
+export interface DerivativesMarketSummaryDbRow {
+  trade_date: string;
+  underlying: string;
+  futures_price_change_pct: number | null;
+  futures_oi_change_pct: number | null;
+  futures_positioning_state: string | null;
+  positioning_state_basis: string | null;
+  futures_basis_points: number | null;
+  futures_basis_pct: number | null;
+  days_to_expiry: number | null;
+  expiry_week: number | null;
+  /** Near-contract OI as % of that day's total OI across expiries (Phase 3). */
+  rollover_pct: number | null;
+  pcr_oi_near: number | null;
+  pcr_oi_all: number | null;
+  /** Trailing-1y percentile of pcr_oi_all (Phase 3). */
+  pcr_oi_all_pctile_1y: number | null;
+  pcr_volume: number | null;
+  atm_iv: number | null;
+  atm_iv_change: number | null;
+  /** Trailing-1y percentile of atm_iv (Phase 3). */
+  atm_iv_pctile_1y: number | null;
+  highest_call_oi_strike: number | null;
+  highest_put_oi_strike: number | null;
+  largest_fresh_call_oi_strike: number | null;
+  largest_fresh_put_oi_strike: number | null;
+  max_pain: number | null;
+  call_unwinding_above_spot: number | null;
+  put_unwinding_below_spot: number | null;
+  notes: string | null;
+}
+
+export interface DerivativesParticipantSummaryDbRow {
+  trade_date: string;
+  fii_index_fut_net: number | null;
+  fii_index_fut_ls_ratio: number | null;
+  fii_index_fut_net_chg_1d: number | null;
+  fii_index_fut_net_chg_5d: number | null;
+  fii_index_fut_net_chg_20d: number | null;
+  fii_net_notional_cr: number | null;
+  fii_net_exposure_pctile_1y: number | null;
+  /** Trailing-2y (≤504 obs, min 400) percentile of fii_net_notional_cr (Phase 3). */
+  fii_net_exposure_pctile_2y: number | null;
+  fii_index_opt_net_calls: number | null;
+  fii_index_opt_net_puts: number | null;
+  client_index_fut_net: number | null;
+  pro_index_fut_net: number | null;
+  positioning_bias: string | null;
+  squeeze_risk: string | null;
+  confidence: string | null;
+  notes: string | null;
 }
 
 export interface CorporateActionDbRow {

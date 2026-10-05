@@ -25,9 +25,22 @@ import {
 import { fetchFiiDii, fetchGiftNifty } from './nse-fetcher';
 import { INDEX_HISTORY_MIN_DATE } from './nse-indices';
 import { createProgressReporter, formatSyncSummary, type SyncProgress } from './progress';
-import type { IndexConstituentSeedRow, InstrumentSeedRow, SavedScanRow } from './schema';
+import type {
+  DerivativesMarketSummaryDbRow,
+  IndexConstituentSeedRow,
+  InstrumentSeedRow,
+  SavedScanRow,
+} from './schema';
 import { SqlGuardError } from './sql-guard';
-import type { InstrumentRow, SyncResult } from './store';
+import type {
+  ContinuousFuturesRow,
+  DerivativesRead,
+  DerivativesSyncOptionsResult,
+  DerivativesSyncResult,
+  DerivativesSyncSourceResult,
+  InstrumentRow,
+  SyncResult,
+} from './store';
 import { IndexNotFoundError, MarketDataStore } from './store';
 
 function getPackageRoot(): string {
@@ -1292,6 +1305,323 @@ const nseFetchFiiDiiTool: Tool<{ days?: number; date?: string }> = {
 };
 
 // ---------------------------------------------------------------------------
+// Derivatives (plan derivatives-data-capture.md, Lane C) — shared formatting
+// for the sync-derivatives CLI command and the two tools below.
+// ---------------------------------------------------------------------------
+
+/** `+1,234` / `-1,234` — contract counts and changes read as deltas. */
+function signedCount(n: number): string {
+  return `${n < 0 ? '-' : '+'}${Math.abs(n).toLocaleString('en-IN')}`;
+}
+
+function orDash(n: number | null | undefined, fmt: (v: number) => string): string {
+  return n === null || n === undefined ? '-' : fmt(n);
+}
+
+const EXPIRY_WEEK_CAVEAT = 'expiry week — discount futures OI signals (rollover noise)';
+
+/** Human summary of a syncDerivatives() run: per-source counts, loud stop lines. */
+export function formatDerivativesSyncResult(result: DerivativesSyncResult): string {
+  const lines: string[] = [];
+  const source = (label: string, r: DerivativesSyncSourceResult): void => {
+    lines.push(
+      `${label.padEnd(16)} ${r.daysIngested} day(s) ingested, ${r.daysMissing} missing (holiday / not yet published)`,
+    );
+    if (r.stoppedAt !== undefined) {
+      lines.push(
+        `!! ${label} STOPPED at ${r.stoppedAt} — ${r.stopReason ?? 'unknown error'}. Later days were not fetched; re-run sync-derivatives to resume.`,
+      );
+    }
+  };
+  source('F&O bhavcopy', result.futures);
+  source('Participant OI', result.participantOi);
+  const options: DerivativesSyncOptionsResult = result.options;
+  lines.push(`${'Options'.padEnd(16)} ${options.daysProcessed} day(s) processed`);
+  if (options.stoppedAt !== undefined) {
+    lines.push(
+      `!! Options STOPPED at ${options.stoppedAt} — ${options.stopReason ?? 'unknown error'}. Later days were not processed; re-run sync-derivatives to resume.`,
+    );
+  }
+  lines.push(
+    `${'Summaries'.padEnd(16)} ${result.summaries.marketRows} market row(s), ${result.summaries.participantRows} participant row(s) recomputed`,
+  );
+  return lines.join('\n');
+}
+
+/** One underlying's roll-adjusted continuous series, for the optional table. */
+export interface ContinuousSeriesSection {
+  underlying: string;
+  rows: ContinuousFuturesRow[];
+}
+
+/** True when the summary row carries any Phase 2 option column. */
+function hasOptionColumns(s: DerivativesMarketSummaryDbRow): boolean {
+  return (
+    s.pcr_oi_near !== null ||
+    s.pcr_oi_all !== null ||
+    s.pcr_volume !== null ||
+    s.atm_iv !== null ||
+    s.highest_call_oi_strike !== null ||
+    s.highest_put_oi_strike !== null ||
+    s.max_pain !== null
+  );
+}
+
+/**
+ * Compact plain-text derivatives read (plan "Desired Daily Output"):
+ * per-underlying futures positioning with options context, institutional
+ * positioning, divergence flags, and a short positioning-state history.
+ * `opts.series` appends a roll-adjusted continuous-futures table per
+ * underlying. Returns null when there is no derivatives data.
+ */
+export function formatDerivativesRead(
+  read: DerivativesRead,
+  opts: { series?: ContinuousSeriesSection[] } = {},
+): string | null {
+  const { marketSummary, participantSummary, latestFutures } = read;
+  if (marketSummary.length === 0 && participantSummary.length === 0 && latestFutures.length === 0) {
+    return null;
+  }
+
+  const lines: string[] = [];
+
+  // marketSummary is chronological per underlying — the last row per underlying wins.
+  const latestSummaryByUnderlying = new Map<string, DerivativesMarketSummaryDbRow>();
+  for (const row of marketSummary) latestSummaryByUnderlying.set(row.underlying, row);
+  const futuresByUnderlying = new Map(latestFutures.map((r) => [r.underlying, r]));
+  const underlyings = [
+    ...new Set([...latestSummaryByUnderlying.keys(), ...futuresByUnderlying.keys()]),
+  ].sort();
+
+  for (const u of underlyings) {
+    const s = latestSummaryByUnderlying.get(u);
+    const f = futuresByUnderlying.get(u);
+    lines.push(`${u} futures (${s?.trade_date ?? f?.trade_date ?? '-'})`);
+    lines.push(
+      `  state: ${s?.futures_positioning_state ?? '-'}${
+        s?.positioning_state_basis === 'combined' ? ' (near+next combined)' : ''
+      } | days to expiry: ${orDash(s?.days_to_expiry, String)}`,
+    );
+    if (s?.expiry_week === 1) lines.push(`  [${EXPIRY_WEEK_CAVEAT}]`);
+    lines.push(
+      `  basis: ${orDash(s?.futures_basis_pct, (v) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`)}` +
+        ` | near OI: ${orDash(f?.open_interest, (v) => v.toLocaleString('en-IN'))}` +
+        ` (chg ${orDash(f?.oi_change, signedCount)})` +
+        ` | close: ${orDash(f?.close, (v) => v.toLocaleString('en-IN'))}` +
+        `${f ? ` | expiry: ${f.expiry_date}` : ''}`,
+    );
+    // Rollover share during expiry week (Phase 3 item 2a) — meaningless
+    // outside it, so it only prints alongside the expiry-week caveat.
+    if (s?.expiry_week === 1 && s.rollover_pct !== null) {
+      lines.push(
+        `  rollover: ${s.rollover_pct.toFixed(1)}% of total OI still in the near contract`,
+      );
+    }
+    // Options context (Phase 2 columns + Phase 3 IV percentile), only when
+    // the options pass has populated this underlying's summary.
+    if (s !== undefined && hasOptionColumns(s)) {
+      const iv = (v: number): string => `${(v * 100).toFixed(1)}%`;
+      const strike = (v: number): string => v.toLocaleString('en-IN');
+      lines.push(
+        `  options: PCR OI near ${orDash(s.pcr_oi_near, (v) => v.toFixed(2))}` +
+          ` / all ${orDash(s.pcr_oi_all, (v) => v.toFixed(2))}` +
+          ` | ATM IV ${orDash(s.atm_iv, iv)}` +
+          ` (chg ${orDash(s.atm_iv_change, (v) => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}pp`)}` +
+          `${s.atm_iv_pctile_1y !== null ? ` | 1y pctile ${s.atm_iv_pctile_1y.toFixed(0)}` : ''})`,
+      );
+      lines.push(
+        `  resistance (max call OI): ${orDash(s.highest_call_oi_strike, strike)}` +
+          ` | support (max put OI): ${orDash(s.highest_put_oi_strike, strike)}`,
+      );
+      lines.push(
+        `  fresh OI: calls at ${orDash(s.largest_fresh_call_oi_strike, strike)}` +
+          `, puts at ${orDash(s.largest_fresh_put_oi_strike, strike)}` +
+          ` | unwinding: calls above spot ${orDash(s.call_unwinding_above_spot, (v) => v.toLocaleString('en-IN'))}` +
+          `, puts below spot ${orDash(s.put_unwinding_below_spot, (v) => v.toLocaleString('en-IN'))}`,
+      );
+      lines.push(`  max pain: ${orDash(s.max_pain, strike)} (expiry reference only)`);
+    }
+    lines.push('');
+  }
+
+  const p = participantSummary.at(-1);
+  if (p) {
+    lines.push(`Institutional positioning (${p.trade_date}) — all index derivatives combined`);
+    lines.push(
+      `  FII index-futures net: ${orDash(p.fii_index_fut_net, signedCount)} contracts` +
+        ` (chg 1d ${orDash(p.fii_index_fut_net_chg_1d, signedCount)}` +
+        ` | 5d ${orDash(p.fii_index_fut_net_chg_5d, signedCount)}` +
+        ` | 20d ${orDash(p.fii_index_fut_net_chg_20d, signedCount)})`,
+    );
+    lines.push(
+      `  1-y percentile: ${orDash(p.fii_net_exposure_pctile_1y, (v) => v.toFixed(0))}` +
+        ` | bias: ${p.positioning_bias ?? '-'}` +
+        ` | squeeze risk: ${p.squeeze_risk ?? '-'}` +
+        ` | confidence: ${p.confidence ?? '-'}`,
+    );
+    const client = p.client_index_fut_net;
+    lines.push(
+      `  Client (retail) net index futures: ${orDash(client, signedCount)}` +
+        `${
+          client === null
+            ? ''
+            : ` (${client > 0 ? 'net long' : client < 0 ? 'net short' : 'flat'}; contrarian at extremes)`
+        }`,
+    );
+    lines.push('');
+  }
+
+  // Divergence flags (Phase 3 item 4) — section omitted when none fire.
+  if (read.divergences.length > 0) {
+    lines.push('Divergences');
+    for (const d of read.divergences) lines.push(`  - ${d}`);
+    lines.push('');
+  }
+
+  if (marketSummary.length > 0) {
+    const historyUnderlyings = [...latestSummaryByUnderlying.keys()].sort();
+    const dates = [...new Set(marketSummary.map((r) => r.trade_date))].sort();
+    const byKey = new Map(marketSummary.map((r) => [`${r.trade_date}|${r.underlying}`, r]));
+    lines.push(`Positioning history (${dates.length} day(s))`);
+    lines.push(
+      `  ${'Date'.padEnd(12)}${historyUnderlyings.map((u) => u.padEnd(16)).join('')}`.trimEnd(),
+    );
+    for (const d of dates) {
+      lines.push(
+        `  ${d.padEnd(12)}${historyUnderlyings
+          .map((u) => (byKey.get(`${d}|${u}`)?.futures_positioning_state ?? '-').padEnd(16))
+          .join('')}`.trimEnd(),
+      );
+    }
+  }
+
+  // Roll-adjusted continuous futures tables (Phase 3 item 2b). adjustedClose
+  // is for trend/indicator continuity across rolls; Close is the real print.
+  for (const section of opts.series ?? []) {
+    if (section.rows.length === 0) continue;
+    lines.push('');
+    lines.push(
+      `${section.underlying} continuous futures (${section.rows.length} session(s), roll-adjusted — Adjusted is for trend continuity, Close is the real print)`,
+    );
+    lines.push(`  ${'Date'.padEnd(12)}${'Close'.padStart(12)}${'Adjusted'.padStart(12)}`);
+    for (const r of section.rows) {
+      lines.push(
+        `  ${r.date.padEnd(12)}${r.close.toFixed(2).padStart(12)}${r.adjustedClose
+          .toFixed(2)
+          .padStart(12)}${r.rolled ? '  <- roll' : ''}`,
+      );
+    }
+  }
+
+  return lines.join('\n').trimEnd();
+}
+
+// ---------------------------------------------------------------------------
+// nse_sync_derivatives
+// ---------------------------------------------------------------------------
+
+const nseSyncDerivativesTool: Tool<{ from?: string; to?: string; recompute?: boolean }> = {
+  name: 'nse_sync_derivatives',
+  description:
+    'Catch-up sync of the NIFTY/BANKNIFTY derivatives layer: fetches missing days of the NSE F&O bhavcopy (index futures) and the participant-wise open-interest report, stores the raw rows, and recomputes the positioning summaries (futures price–OI state, FII net exposure with 1-year percentile). Each source resumes from its last ingested day — about 2 years back on an empty database, so the first run is long. A holiday (404) is recorded and skipped; a hard fetch failure stops that source loudly at the failed date — re-run to resume. Set recompute: true to additionally rebuild every derived summary (options pass included) over the full stored history from the cached raw files — useful after an upgrade adds derived columns; raw tables are never touched.',
+  toolset: 'market',
+  maxResultChars: 4000,
+  capabilities: {
+    network: { allowedHosts: ['nsearchives.nseindia.com', 'archives.nseindia.com'] },
+  },
+  schema: {
+    type: 'object',
+    properties: {
+      from: {
+        type: 'string',
+        description:
+          'Start date YYYY-MM-DD. Default: the day after the last ingested date per source.',
+      },
+      to: { type: 'string', description: 'End date YYYY-MM-DD. Default: today.' },
+      recompute: {
+        type: 'boolean',
+        description:
+          'Rebuild all derived summaries over the full stored history from cached raw files (default false).',
+      },
+    },
+    required: [],
+  },
+  async execute(args, ctx): Promise<ToolResult> {
+    return withStoreAsync(async (store) => {
+      ctx.emit?.({
+        type: 'progress',
+        toolName: 'nse_sync_derivatives',
+        message: 'Syncing derivatives data (F&O bhavcopy + participant OI)…',
+        audience: 'user',
+      });
+      const result = await store.syncDerivatives({
+        from: args.from || undefined,
+        to: args.to || undefined,
+        recompute: args.recompute === true,
+      });
+      return { ok: true, value: formatDerivativesSyncResult(result) };
+    });
+  },
+};
+
+// ---------------------------------------------------------------------------
+// nse_get_derivatives
+// ---------------------------------------------------------------------------
+
+const nseGetDerivativesTool: Tool<{ days?: number; series_days?: number }> = {
+  name: 'nse_get_derivatives',
+  description:
+    'Get the NIFTY/BANKNIFTY derivatives positioning read from local data: latest futures positioning state (long_buildup / short_buildup / short_covering / long_unwinding) with basis and expiry-week context, options context (PCR, ATM IV with 1-year percentile, max call/put OI strikes as resistance/support, fresh OI and unwinding, max pain), FII index-futures net positioning with 1d/5d/20d changes and a 1-year percentile, retail (Client) net as a contrarian line, mechanical positioning-divergence flags, and a short positioning-state history. Set series_days for a roll-adjusted continuous near-futures series. Positioning is a confirmation layer — price and breadth decide deployment. Populate with nse_sync_derivatives.',
+  toolset: 'market',
+  capabilities: {},
+  maxResultChars: 10000,
+  cache: { ttlMs: 300_000 },
+  schema: {
+    type: 'object',
+    properties: {
+      days: {
+        type: 'number',
+        description: 'Trading days of positioning history to include (default 10, max 60).',
+      },
+      series_days: {
+        type: 'number',
+        description:
+          'When set (1–504), append a roll-adjusted continuous near-futures table per underlying: date, real close, back-ratio-adjusted close, roll markers.',
+      },
+    },
+    required: [],
+  },
+  async execute(args): Promise<ToolResult> {
+    const days = Math.min(Math.max(Math.trunc(args.days ?? 10), 1), 60);
+    const seriesDays =
+      args.series_days === undefined
+        ? undefined
+        : Math.min(Math.max(Math.trunc(args.series_days), 1), 504);
+    return withStore((store) => {
+      const series =
+        seriesDays === undefined
+          ? undefined
+          : (['NIFTY', 'BANKNIFTY'] as const)
+              .map((underlying) => ({
+                underlying: underlying as string,
+                rows: store.getContinuousFuturesSeries(underlying, { days: seriesDays }),
+              }))
+              .filter((s) => s.rows.length > 0);
+      const text = formatDerivativesRead(store.getDerivativesRead({ days }), { series });
+      if (text === null) {
+        return {
+          ok: false,
+          error:
+            'No derivatives data yet. Run nse_sync_derivatives (CLI: nse-market-data sync-derivatives) first.',
+          code: 'not_available',
+        };
+      }
+      return { ok: true, value: text };
+    });
+  },
+};
+
+// ---------------------------------------------------------------------------
 // nse_get_corporate_actions
 // ---------------------------------------------------------------------------
 
@@ -1557,7 +1887,17 @@ indicators_daily — keyed on symbol, date, then:
 
 market_state_daily — one row per date: date, nifty_close, nifty_vs_ema50, nifty_vs_ema200, nifty_ema50_slope, nifty_stage, nifty_sniper_score, advances, declines, unchanged_count, ad_ratio, pct_above_50ma, pct_above_200ma, new_highs, new_lows, up_volume, down_volume, pct_up_2, pct_down_2, pct_above_vwap, ema_stack_bull_pct, ema200_breadth_pct, ema50_breadth_pct, macd_breadth_pct, adx_trending_pct, avg_rsi, pct_oversold, pct_overbought, smart_money_acc_count, smart_money_dist_count, bull_divergence_count, bear_divergence_count, bb_squeeze_count, gap_ups_count, gap_downs_count, vol_surges_count, stage2_pct, stage4_pct, mood_score, india_vix
 
-sector_state_daily — one row per (date, sector): date, sector, sector_index_symbol, sector_return_1d, sector_return_1w, sector_return_1m, sector_return_3m, sector_return_6m, sector_return_ytd, rs_rank, rs_rank_prev_week, rs_rank_delta_1w, pct_members_uptrend, pct_members_stage2, advances, declines, avg_member_rs, avg_member_composite, top_stock_symbol, top_stock_return_1d, breadth_pct`;
+sector_state_daily — one row per (date, sector): date, sector, sector_index_symbol, sector_return_1d, sector_return_1w, sector_return_1m, sector_return_3m, sector_return_6m, sector_return_ytd, rs_rank, rs_rank_prev_week, rs_rank_delta_1w, pct_members_uptrend, pct_members_stage2, advances, declines, avg_member_rs, avg_member_composite, top_stock_symbol, top_stock_return_1d, breadth_pct
+
+derivatives_futures_daily — one row per (trade_date, underlying, expiry_date), NIFTY/BANKNIFTY index futures: trade_date, underlying, expiry_date, contract_month ('near', 'next' or 'far'), open, high, low, close, settlement_price, volume, turnover, open_interest, oi_change, lot_size, spot_close, basis_points, basis_pct, source, source_ref, fetched_at, quality_flag
+
+derivatives_participant_oi_daily — one row per (trade_date, participant_type, instrument_bucket): trade_date, participant_type ('FII', 'DII', 'PRO' or 'CLIENT'), instrument_bucket ('INDEX_FUTURES', 'INDEX_CALLS', 'INDEX_PUTS', 'STOCK_FUTURES', 'STOCK_CALLS' or 'STOCK_PUTS'), long_contracts, short_contracts, net_contracts, long_short_ratio, source, source_ref, fetched_at, quality_flag
+
+derivatives_options_daily — one row per (trade_date, underlying, expiry_date, strike, option_type), NIFTY/BANKNIFTY index options, RETAINED SUBSET only (nearest two expiries, strikes within ±10% of spot): trade_date, underlying, expiry_date, strike, option_type ('CE' or 'PE'), close, settlement_price, volume, open_interest, oi_change, implied_volatility (computed Black-76, nullable), parser_version, source, source_ref, fetched_at, quality_flag
+
+derivatives_market_summary_daily — one row per (trade_date, underlying): trade_date, underlying, futures_price_change_pct, futures_oi_change_pct, futures_positioning_state ('long_buildup', 'short_buildup', 'short_covering' or 'long_unwinding'), positioning_state_basis ('single' or 'combined'), futures_basis_points, futures_basis_pct, days_to_expiry, expiry_week, rollover_pct (near-contract OI as % of that day's total OI), pcr_oi_near, pcr_oi_all, pcr_oi_all_pctile_1y, pcr_volume, atm_iv, atm_iv_change, atm_iv_pctile_1y, highest_call_oi_strike, highest_put_oi_strike, largest_fresh_call_oi_strike, largest_fresh_put_oi_strike, max_pain, call_unwinding_above_spot, put_unwinding_below_spot, notes (the option columns are computed from each day's FULL chain, not just the retained rows)
+
+derivatives_participant_summary_daily — one row per trade_date: trade_date, fii_index_fut_net, fii_index_fut_ls_ratio, fii_index_fut_net_chg_1d, fii_index_fut_net_chg_5d, fii_index_fut_net_chg_20d, fii_net_notional_cr, fii_net_exposure_pctile_1y, fii_net_exposure_pctile_2y (trailing ≤504 obs, needs 400), fii_index_opt_net_calls, fii_index_opt_net_puts, client_index_fut_net, pro_index_fut_net, positioning_bias ('supportive', 'neutral' or 'opposed'), squeeze_risk ('none', 'short_squeeze' or 'long_squeeze'), confidence, notes`;
 
 interface MarketQueryArgs {
   sql?: string;
@@ -2263,6 +2603,8 @@ export function createNseMarketDataTools(): Tool[] {
     nseGetIndexTool as Tool,
     nseGetFiiDiiTool as Tool,
     nseFetchFiiDiiTool as Tool,
+    nseSyncDerivativesTool as Tool,
+    nseGetDerivativesTool as Tool,
     nseGetCorporateActionsTool as Tool,
     nseGetBulkBlockTool as Tool,
     nseGetGiftNiftyTool as Tool,

@@ -30,6 +30,7 @@ import {
   writeLocalManifest,
 } from './seed';
 import { type ConstituentRefresh, IndexNotFoundError, MarketDataStore } from './store';
+import { formatDerivativesRead, formatDerivativesSyncResult } from './tools';
 
 function getPackageRoot(): string {
   // dist/cli.js is one level below package root
@@ -199,6 +200,13 @@ Commands:
                             Fetch corporate actions (dividends, splits, bonus)
   fetch-bulk-block [--date YYYY-MM-DD]
                             Fetch bulk and block deals from NSE
+  sync-derivatives [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--recompute]
+                            Catch-up sync of NIFTY/BANKNIFTY derivatives: F&O bhavcopy
+                            futures + participant-wise OI, then recompute the
+                            positioning summaries. First run backfills ~2 years.
+                            --recompute rebuilds every derived summary (options
+                            pass included) over the full stored history from the
+                            cached raw files; raw tables are never touched.
   import-instruments --csv PATH [--report PATH] [--backfill-days N] [--batch N]
            [--delay-ms N] [--limit N]
                             Add-only import of a Symbol,Description,Sector,Industry CSV:
@@ -892,6 +900,36 @@ Options:
         const rows = await fetchBulkBlockDeals(dateFlag);
         const saved = store.upsertBulkBlockDeals(rows);
         console.log(`Saved ${saved} bulk/block deal rows for ${dateFlag}`);
+        break;
+      }
+
+      // -----------------------------------------------------------------------
+      case 'sync-derivatives': {
+        const fromFlag = getFlag(args, '--from');
+        const toFlag = getFlag(args, '--to');
+        const recompute = hasFlag(args, '--recompute');
+        console.log(
+          recompute
+            ? 'Syncing derivatives, then recomputing all derived summaries from cached raw files...'
+            : 'Syncing derivatives (F&O bhavcopy + participant OI)...',
+        );
+        const result = await store.syncDerivatives({ from: fromFlag, to: toFlag, recompute });
+        console.log(formatDerivativesSyncResult(result));
+
+        const read = formatDerivativesRead(store.getDerivativesRead());
+        if (read !== null) {
+          console.log('');
+          console.log(read);
+        }
+
+        if (
+          result.futures.stoppedAt !== undefined ||
+          result.participantOi.stoppedAt !== undefined ||
+          result.options.stoppedAt !== undefined
+        ) {
+          // The loud stop lines are already printed above; exit nonzero so cron notices.
+          process.exitCode = 1;
+        }
         break;
       }
 

@@ -25,7 +25,27 @@ import type {
   StageDist,
   TopStockRow,
 } from './dashboard';
+import {
+  assignContractMonths,
+  black76ImpliedVol,
+  classifyPositioning,
+  computeOptionSummary,
+  daysToExpiry,
+  detectPositioningDivergences,
+  EXPIRY_WEEK_MAX_DAYS,
+  forwardForExpiry,
+  longShortRatio,
+  netContracts,
+  type OptionSummary,
+  percentileRank,
+} from './derivatives';
 import { fetchOhlcv } from './fetcher';
+import {
+  type FoFuturesRow,
+  type FoOptionRow,
+  fetchFoBhavcopy,
+  parseFoOptions,
+} from './fo-bhavcopy';
 import {
   aggregateToMonthly,
   aggregateToWeekly,
@@ -58,7 +78,7 @@ import {
   detectCandlePatterns,
 } from './indicators';
 import type { ArchiveRange } from './nse-archive';
-import { weekdaysBetween } from './nse-archive';
+import { toDdMmYyyy, weekdaysBetween } from './nse-archive';
 import {
   catalogueByName,
   catalogueBySymbol,
@@ -73,6 +93,7 @@ import {
   normalizeIndexName,
   suggestIndexNames,
 } from './nse-indices';
+import { fetchParticipantOi, type ParticipantOiRow } from './participant-oi';
 import { detectChartPattern } from './patterns';
 import {
   emptySummary,
@@ -87,6 +108,9 @@ import {
 import type {
   BulkBlockDealDbRow,
   CorporateActionDbRow,
+  DerivativesFuturesDbRow,
+  DerivativesMarketSummaryDbRow,
+  DerivativesParticipantSummaryDbRow,
   FiiDiiDbRow,
   IndexConstituentSeedRow,
   InstrumentSeedRow,
@@ -482,6 +506,112 @@ export interface ConstituentRefresh {
 const YAHOO_WRITE_BATCH = 100;
 const PRICE_SOURCE_SCHEMA_VERSION = 37;
 
+/**
+ * Spot series for futures basis, from our own ohlcv_daily (plan
+ * derivatives-data-capture.md: never a second source, so basis is internally
+ * consistent). Rows whose date has no ohlcv bar fall back to the bhavcopy's
+ * UndrlygPric.
+ */
+const DERIVATIVES_SPOT_SYMBOLS: Record<string, string> = {
+  NIFTY: '^NSEI',
+  BANKNIFTY: '^NSEBANK',
+};
+
+/** How far back syncDerivatives backfills on an empty table (plan Phase 1: ~2 years). */
+const DERIVATIVES_BACKFILL_DAYS = 730;
+
+/**
+ * Recorded on every derivatives_options_daily row because implied_volatility is
+ * COMPUTED by us, not reported by NSE: Black-76 on settlement price with r = 0
+ * discounting (see src/derivatives.ts). Bump the suffix when the formula changes
+ * so stale IVs are identifiable and recomputable from the cached raw files.
+ */
+export const OPTIONS_PARSER_VERSION = 'black76-r0/1';
+
+/**
+ * Options retention (plan "D. Option chain", decided): keep only the nearest
+ * TWO expiries per underlying, strikes within ±10% of spot. Everything else is
+ * summarized from the full in-memory chain at ingest time, then discarded —
+ * reproducibility comes from the cached raw bhavcopy files, not from the DB.
+ */
+const OPTIONS_RETAINED_EXPIRIES = 2;
+const OPTIONS_STRIKE_BAND_PCT = 10;
+
+/**
+ * Phase 3 percentile windows (trailing TRADING observations, window includes
+ * the current one). 1y ≈ 252 sessions at the default 60-observation minimum;
+ * the 2y FII window is ≤504 sessions and demands 400 observations before it
+ * speaks — it activates as history grows past the current backfill depth.
+ */
+const SUMMARY_PCTILE_1Y_WINDOW = 252;
+const FII_PCTILE_2Y_WINDOW = 504;
+const FII_PCTILE_2Y_MIN_OBSERVATIONS = 400;
+
+/** getContinuousFuturesSeries default and clamp bounds (sessions). */
+const CONTINUOUS_SERIES_DEFAULT_DAYS = 120;
+const CONTINUOUS_SERIES_MAX_DAYS = 504;
+
+/**
+ * One session of the roll-adjusted continuous near-contract futures series
+ * (Phase 3 item 2b). `close` is the real near-contract print; `adjustedClose`
+ * is the back-ratio-adjusted value for trend/indicator continuity across rolls
+ * — NOT a traded price. On a roll, all EARLIER adjusted closes are multiplied
+ * by (new near close ÷ old near close) on the last shared date.
+ */
+export interface ContinuousFuturesRow {
+  date: string;
+  close: number;
+  adjustedClose: number;
+  expiryDate: string;
+  /** True on the first session whose near contract differs from the previous session's. */
+  rolled: boolean;
+  /** Total OI across all of that day's expiries; null when every row's OI is NULL. */
+  totalOi: number | null;
+}
+
+/** One derivatives source's share of a syncDerivatives() run. */
+export interface DerivativesSyncSourceResult {
+  daysIngested: number;
+  daysMissing: number;
+  /** First date that failed after retries; the loop stopped here ("gap is loud"). */
+  stoppedAt?: string;
+  stopReason?: string;
+}
+
+/** The options pass's share of a syncDerivatives() run (Phase 2). */
+export interface DerivativesSyncOptionsResult {
+  /** Trade dates whose option chain was parsed, retained and summarized. */
+  daysProcessed: number;
+  /** First date that failed; the pass stopped here ("gap is loud"). */
+  stoppedAt?: string;
+  stopReason?: string;
+}
+
+export interface DerivativesSyncResult {
+  futures: DerivativesSyncSourceResult;
+  participantOi: DerivativesSyncSourceResult;
+  /** Summary rows recomputed from the earliest newly-ingested date. */
+  summaries: { marketRows: number; participantRows: number };
+  /** Options catch-up over futures dates with no option rows yet (Phase 2). */
+  options: DerivativesSyncOptionsResult;
+}
+
+/** Structured derivatives read for the tool/CLI layer (Lane C). */
+export interface DerivativesRead {
+  /** Latest N market-summary rows per underlying, chronological. */
+  marketSummary: DerivativesMarketSummaryDbRow[];
+  /** Latest N participant-summary rows, chronological. */
+  participantSummary: DerivativesParticipantSummaryDbRow[];
+  /** The latest trade date's near-contract futures rows, one per underlying. */
+  latestFutures: DerivativesFuturesDbRow[];
+  /**
+   * Positioning-divergence sentences (Phase 3 item 4), computed on read from
+   * the latest summaries plus ohlcv_daily (^NSEI) and market_state_daily.
+   * Empty when nothing fires or there is no derivatives data.
+   */
+  divergences: string[];
+}
+
 export class MarketDataStore {
   private readonly db: DatabaseType;
   private readonly dbPath: string;
@@ -526,6 +656,14 @@ export class MarketDataStore {
 
   private bhavCacheDir(): string | null {
     return this.cacheDir ? join(this.cacheDir, 'nse-bhavcopy') : null;
+  }
+
+  private foCacheDir(): string | null {
+    return this.cacheDir ? join(this.cacheDir, 'nse-fo-bhavcopy') : null;
+  }
+
+  private participantOiCacheDir(): string | null {
+    return this.cacheDir ? join(this.cacheDir, 'nse-participant-oi') : null;
   }
 
   /**
@@ -2541,6 +2679,36 @@ export class MarketDataStore {
       sniper_score: number | null;
     }>;
     breadth: MarketStateRow | null;
+    /**
+     * Derivatives positioning (plan derivatives-data-capture.md, Lane C). Present
+     * only when derivatives_market_summary_daily has a row at or before as_of —
+     * with no derivatives data the brief is byte-identical to before Phase 1.
+     */
+    derivatives?: {
+      as_of: string;
+      futures: Array<{
+        underlying: string;
+        positioning_state: string | null;
+        positioning_state_basis: string | null;
+        basis_pct: number | null;
+        days_to_expiry: number | null;
+        expiry_week: number | null;
+        pcr_oi_near: number | null;
+        atm_iv: number | null;
+        highest_call_oi_strike: number | null;
+        highest_put_oi_strike: number | null;
+        note: string | null;
+      }>;
+      /** Positioning-divergence sentences (Phase 3 item 4), computed on read. */
+      divergences: string[];
+      fii_index_futures: {
+        net_contracts: number | null;
+        net_chg_5d: number | null;
+        pctile_1y: number | null;
+        positioning_bias: string | null;
+        squeeze_risk: string | null;
+      } | null;
+    };
   } {
     // 1. Determine as_of date
     const s1 = this.db.prepare('SELECT MAX(date) as d FROM indicators_daily');
@@ -2925,6 +3093,82 @@ export class MarketDataStore {
     s15.finalize();
     const breadth = breadthRow ?? null;
 
+    // 9. Derivatives (Lane C) — the latest summary date at or before asOf, same
+    // staleness posture as the other sections. No rows → no section at all.
+    let derivatives: ReturnType<typeof this.getMarketBrief>['derivatives'];
+    const s16 = this.db.prepare(
+      'SELECT MAX(trade_date) AS d FROM derivatives_market_summary_daily WHERE trade_date <= ?',
+    );
+    const derivDate = (s16.get([asOf]) as { d: string | null }).d;
+    s16.finalize();
+    if (derivDate !== null) {
+      const s17 = this.db.prepare(
+        `SELECT underlying, futures_positioning_state, positioning_state_basis,
+                futures_basis_pct, days_to_expiry, expiry_week,
+                pcr_oi_near, atm_iv, highest_call_oi_strike, highest_put_oi_strike
+         FROM derivatives_market_summary_daily WHERE trade_date = ? ORDER BY underlying ASC`,
+      );
+      const summaryRows = s17.all([derivDate]) as Array<{
+        underlying: string;
+        futures_positioning_state: string | null;
+        positioning_state_basis: string | null;
+        futures_basis_pct: number | null;
+        days_to_expiry: number | null;
+        expiry_week: number | null;
+        pcr_oi_near: number | null;
+        atm_iv: number | null;
+        highest_call_oi_strike: number | null;
+        highest_put_oi_strike: number | null;
+      }>;
+      s17.finalize();
+
+      const s18 = this.db.prepare(
+        `SELECT trade_date, fii_index_fut_net, fii_index_fut_net_chg_5d,
+                fii_net_exposure_pctile_1y, positioning_bias, squeeze_risk
+         FROM derivatives_participant_summary_daily
+         WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 1`,
+      );
+      const fiiRow = s18.get([derivDate]) as {
+        trade_date: string;
+        fii_index_fut_net: number | null;
+        fii_index_fut_net_chg_5d: number | null;
+        fii_net_exposure_pctile_1y: number | null;
+        positioning_bias: string | null;
+        squeeze_risk: string | null;
+      } | null;
+      s18.finalize();
+
+      derivatives = {
+        as_of: derivDate,
+        futures: summaryRows.map((r) => ({
+          underlying: r.underlying,
+          positioning_state: r.futures_positioning_state,
+          positioning_state_basis: r.positioning_state_basis,
+          basis_pct: r.futures_basis_pct,
+          days_to_expiry: r.days_to_expiry,
+          expiry_week: r.expiry_week,
+          pcr_oi_near: r.pcr_oi_near,
+          atm_iv: r.atm_iv,
+          highest_call_oi_strike: r.highest_call_oi_strike,
+          highest_put_oi_strike: r.highest_put_oi_strike,
+          note:
+            r.expiry_week === 1
+              ? 'expiry week — discount futures OI signals (rollover noise)'
+              : null,
+        })),
+        divergences: this.positioningDivergences(derivDate),
+        fii_index_futures: fiiRow
+          ? {
+              net_contracts: fiiRow.fii_index_fut_net,
+              net_chg_5d: fiiRow.fii_index_fut_net_chg_5d,
+              pctile_1y: fiiRow.fii_net_exposure_pctile_1y,
+              positioning_bias: fiiRow.positioning_bias,
+              squeeze_risk: fiiRow.squeeze_risk,
+            }
+          : null,
+      };
+    }
+
     return {
       as_of: asOf,
       regime,
@@ -2934,6 +3178,7 @@ export class MarketDataStore {
       top_setups: topSetups,
       watchlist_alerts: watchlistAlerts,
       breadth: breadth as MarketStateRow | null,
+      ...(derivatives !== undefined ? { derivatives } : {}),
     };
   }
 
@@ -5203,5 +5448,1133 @@ export class MarketDataStore {
     const result = s3.all(params) as unknown as BulkBlockDealDbRow[];
     s3.finalize();
     return result;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Derivatives (Phase 1) — plan derivatives-data-capture.md
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Upsert raw index-futures rows. Per (trade_date, underlying) group: near/next/far
+   * from that group's expiries, spot from ohlcv_daily (UndrlygPric fallback), basis
+   * from settlement vs spot. INSERT OR REPLACE on the PK — a re-fetch overwrites the
+   * row while refreshing fetched_at (plan governance rule 1).
+   */
+  upsertDerivativesFutures(rows: FoFuturesRow[]): number {
+    if (rows.length === 0) return 0;
+    const groups = new Map<string, FoFuturesRow[]>();
+    for (const r of rows) {
+      const key = `${r.tradeDate}|${r.underlying}`;
+      const list = groups.get(key);
+      if (list) list.push(r);
+      else groups.set(key, [r]);
+    }
+    const spotStmt = this.db.prepare('SELECT close FROM ohlcv_daily WHERE symbol = ? AND date = ?');
+    const ins = this.db.prepare(
+      `INSERT OR REPLACE INTO derivatives_futures_daily
+         (trade_date, underlying, expiry_date, contract_month,
+          open, high, low, close, settlement_price, volume, turnover,
+          open_interest, oi_change, lot_size, spot_close, basis_points, basis_pct,
+          source, source_ref, fetched_at, quality_flag)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const fetchedAt = new Date().toISOString();
+    let count = 0;
+    try {
+      this.tx(() => {
+        for (const group of groups.values()) {
+          const first = group[0];
+          if (!first) continue;
+          const months = assignContractMonths(group.map((r) => r.expiryDate));
+          const spotSymbol = DERIVATIVES_SPOT_SYMBOLS[first.underlying];
+          const bar = spotSymbol
+            ? (spotStmt.get([spotSymbol, first.tradeDate]) as { close: number } | null)
+            : null;
+          const sourceRef = `BhavCopy_NSE_FO_0_0_0_${first.tradeDate.replace(/-/g, '')}_F_0000.csv.zip`;
+          for (const r of group) {
+            const spotClose = bar?.close ?? (r.underlyingPrice > 0 ? r.underlyingPrice : null);
+            const basisPoints = spotClose !== null ? r.settlementPrice - spotClose : null;
+            const basisPct =
+              basisPoints !== null && spotClose !== null && spotClose > 0
+                ? (basisPoints / spotClose) * 100
+                : null;
+            ins.run([
+              r.tradeDate,
+              r.underlying,
+              r.expiryDate,
+              months.get(r.expiryDate) ?? 'far',
+              r.open,
+              r.high,
+              r.low,
+              r.close,
+              r.settlementPrice,
+              r.volume,
+              r.turnover,
+              r.openInterest,
+              r.oiChange,
+              r.lotSize,
+              spotClose,
+              basisPoints,
+              basisPct,
+              'nse_fo_bhavcopy',
+              sourceRef,
+              fetchedAt,
+              'final',
+            ]);
+            count++;
+          }
+        }
+      });
+    } finally {
+      spotStmt.finalize();
+      ins.finalize();
+    }
+    return count;
+  }
+
+  /** Upsert raw participant-OI rows with derived net_contracts and long_short_ratio. */
+  upsertParticipantOi(rows: ParticipantOiRow[]): number {
+    if (rows.length === 0) return 0;
+    const ins = this.db.prepare(
+      `INSERT OR REPLACE INTO derivatives_participant_oi_daily
+         (trade_date, participant_type, instrument_bucket, long_contracts, short_contracts,
+          net_contracts, long_short_ratio, source, source_ref, fetched_at, quality_flag)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const fetchedAt = new Date().toISOString();
+    let count = 0;
+    try {
+      this.tx(() => {
+        for (const r of rows) {
+          const sourceRef = `fao_participant_oi_${toDdMmYyyy(r.tradeDate).replace(/-/g, '')}.csv`;
+          ins.run([
+            r.tradeDate,
+            r.participantType,
+            r.instrumentBucket,
+            r.longContracts,
+            r.shortContracts,
+            netContracts(r.longContracts, r.shortContracts),
+            longShortRatio(r.longContracts, r.shortContracts),
+            'nse_participant_oi',
+            sourceRef,
+            fetchedAt,
+            'final',
+          ]);
+          count++;
+        }
+      });
+    } finally {
+      ins.finalize();
+    }
+    return count;
+  }
+
+  /** Spot close for one derivatives underlying/date: ohlcv_daily, else the file's UndrlygPric. */
+  private derivativesSpot(tradeDate: string, underlying: string, fallback: number): number | null {
+    const spotSymbol = DERIVATIVES_SPOT_SYMBOLS[underlying];
+    let bar: { close: number } | null = null;
+    if (spotSymbol) {
+      const stmt = this.db.prepare('SELECT close FROM ohlcv_daily WHERE symbol = ? AND date = ?');
+      bar = stmt.get([spotSymbol, tradeDate]) as { close: number } | null;
+      stmt.finalize();
+    }
+    return bar?.close ?? (fallback > 0 ? fallback : null);
+  }
+
+  /** expiry_date → futures settlement price for one underlying/date (IV forward fallback). */
+  private futuresSettlementByExpiry(tradeDate: string, underlying: string): Map<string, number> {
+    const stmt = this.db.prepare(
+      `SELECT expiry_date, settlement_price FROM derivatives_futures_daily
+       WHERE trade_date = ? AND underlying = ?`,
+    );
+    const rows = stmt.all([tradeDate, underlying]) as unknown as Array<{
+      expiry_date: string;
+      settlement_price: number | null;
+    }>;
+    stmt.finalize();
+    const out = new Map<string, number>();
+    for (const r of rows) {
+      if (r.settlement_price !== null && r.settlement_price > 0) {
+        out.set(r.expiry_date, r.settlement_price);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Upsert raw index-option rows (Phase 2), applying the retention decision:
+   * per (trade_date, underlying) group, keep only the nearest TWO expiries and
+   * strikes within ±10% of spot (ohlcv_daily close, UndrlygPric fallback — same
+   * as futures). The caller summarizes the FULL chain in memory BEFORE this
+   * prunes it; re-running the options sync over the cached raw files recomputes
+   * identical rows, so the DB subset is a working set, not the archive.
+   *
+   * implied_volatility is computed per RETAINED row: Black-76 on settlement
+   * price against that expiry's forward (put-call parity on that expiry's full
+   * chain, else that expiry's futures settlement, else spot — forwardForExpiry).
+   * Rows whose IV is not extractable store NULL. parser_version records the
+   * formula (OPTIONS_PARSER_VERSION). Returns the number of retained rows.
+   */
+  upsertDerivativesOptions(rows: FoOptionRow[]): number {
+    if (rows.length === 0) return 0;
+    const groups = new Map<string, FoOptionRow[]>();
+    for (const r of rows) {
+      const key = `${r.tradeDate}|${r.underlying}`;
+      const list = groups.get(key);
+      if (list) list.push(r);
+      else groups.set(key, [r]);
+    }
+    const ins = this.db.prepare(
+      `INSERT OR REPLACE INTO derivatives_options_daily
+         (trade_date, underlying, expiry_date, strike, option_type,
+          close, settlement_price, volume, open_interest, oi_change,
+          implied_volatility, parser_version, source, source_ref, fetched_at, quality_flag)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const fetchedAt = new Date().toISOString();
+    let count = 0;
+    try {
+      this.tx(() => {
+        for (const group of groups.values()) {
+          const first = group[0];
+          if (!first) continue;
+          const spot = this.derivativesSpot(
+            first.tradeDate,
+            first.underlying,
+            first.underlyingPrice,
+          );
+          const retainedExpiries = new Set(
+            [...new Set(group.map((r) => r.expiryDate))].sort().slice(0, OPTIONS_RETAINED_EXPIRIES),
+          );
+          // No spot at all → the ±10% band has no center; keep the nearest-two
+          // expiries whole rather than silently dropping the day.
+          const inBand = (strike: number): boolean =>
+            spot === null || Math.abs(strike - spot) <= (OPTIONS_STRIKE_BAND_PCT / 100) * spot;
+          const retained = group.filter(
+            (r) => retainedExpiries.has(r.expiryDate) && inBand(r.strike),
+          );
+          if (retained.length === 0) continue;
+
+          const futSettle = this.futuresSettlementByExpiry(first.tradeDate, first.underlying);
+          const forwardByExpiry = new Map<string, number | null>();
+          for (const expiry of retainedExpiries) {
+            forwardByExpiry.set(
+              expiry,
+              forwardForExpiry(
+                group.filter((r) => r.expiryDate === expiry),
+                spot,
+                futSettle.get(expiry) ?? null,
+              ),
+            );
+          }
+          const sourceRef = `BhavCopy_NSE_FO_0_0_0_${first.tradeDate.replace(/-/g, '')}_F_0000.csv.zip`;
+          for (const r of retained) {
+            const forward = forwardByExpiry.get(r.expiryDate) ?? null;
+            const tYears = daysToExpiry(r.tradeDate, r.expiryDate) / 365;
+            const iv =
+              forward !== null && r.settlementPrice > 0
+                ? black76ImpliedVol(r.settlementPrice, forward, r.strike, tYears, r.optionType)
+                : null;
+            ins.run([
+              r.tradeDate,
+              r.underlying,
+              r.expiryDate,
+              r.strike,
+              r.optionType,
+              r.close,
+              r.settlementPrice,
+              r.volume,
+              r.openInterest,
+              r.oiChange,
+              iv,
+              OPTIONS_PARSER_VERSION,
+              'nse_fo_bhavcopy',
+              sourceRef,
+              fetchedAt,
+              'final',
+            ]);
+            count++;
+          }
+        }
+      });
+    } finally {
+      ins.finalize();
+    }
+    return count;
+  }
+
+  /**
+   * Write ONLY the Phase 2 option columns of one derivatives_market_summary_daily
+   * row, inserting a minimal row when the futures pass has not created it yet.
+   * atm_iv_change = atm_iv − the previous trade date's stored atm_iv for this
+   * underlying; null when either side is null. The value jumps at an expiry
+   * roll (yesterday's ATM was a different contract) — accepted, downstream
+   * readers already discount expiry-week distortion via the expiry_week flag.
+   */
+  private updateOptionSummaryColumns(
+    tradeDate: string,
+    underlying: string,
+    summary: OptionSummary,
+  ): void {
+    const prevStmt = this.db.prepare(
+      `SELECT atm_iv FROM derivatives_market_summary_daily
+       WHERE underlying = ? AND trade_date < ? ORDER BY trade_date DESC LIMIT 1`,
+    );
+    const prev = prevStmt.get([underlying, tradeDate]) as { atm_iv: number | null } | null;
+    prevStmt.finalize();
+    const atmIvChange =
+      summary.atmIv !== null && prev !== null && prev.atm_iv !== null
+        ? summary.atmIv - prev.atm_iv
+        : null;
+
+    const ins = this.db.prepare(
+      `INSERT INTO derivatives_market_summary_daily
+         (trade_date, underlying, pcr_oi_near, pcr_oi_all, pcr_volume, atm_iv,
+          atm_iv_change, highest_call_oi_strike, highest_put_oi_strike,
+          largest_fresh_call_oi_strike, largest_fresh_put_oi_strike, max_pain,
+          call_unwinding_above_spot, put_unwinding_below_spot)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (trade_date, underlying) DO UPDATE SET
+         pcr_oi_near = excluded.pcr_oi_near,
+         pcr_oi_all = excluded.pcr_oi_all,
+         pcr_volume = excluded.pcr_volume,
+         atm_iv = excluded.atm_iv,
+         atm_iv_change = excluded.atm_iv_change,
+         highest_call_oi_strike = excluded.highest_call_oi_strike,
+         highest_put_oi_strike = excluded.highest_put_oi_strike,
+         largest_fresh_call_oi_strike = excluded.largest_fresh_call_oi_strike,
+         largest_fresh_put_oi_strike = excluded.largest_fresh_put_oi_strike,
+         max_pain = excluded.max_pain,
+         call_unwinding_above_spot = excluded.call_unwinding_above_spot,
+         put_unwinding_below_spot = excluded.put_unwinding_below_spot`,
+    );
+    try {
+      ins.run([
+        tradeDate,
+        underlying,
+        summary.pcrOiNear,
+        summary.pcrOiAll,
+        summary.pcrVolume,
+        summary.atmIv,
+        atmIvChange,
+        summary.highestCallOiStrike,
+        summary.highestPutOiStrike,
+        summary.largestFreshCallOiStrike,
+        summary.largestFreshPutOiStrike,
+        summary.maxPain,
+        summary.callUnwindingAboveSpot,
+        summary.putUnwindingBelowSpot,
+      ]);
+    } finally {
+      ins.finalize();
+    }
+  }
+
+  /**
+   * Recompute both derived summary tables for every trade_date in [from, to] that has
+   * raw data. Derived tables are reproducible (plan governance rule 2): rows are
+   * upserted wholesale, EXCEPT the Phase 2 option columns, which this futures/
+   * participant recompute must never null out or overwrite — the options pass owns
+   * them (updateOptionSummaryColumns). Market summaries run first so the participant
+   * pass can read that date's NIFTY positioning state for squeeze_risk.
+   */
+  computeDerivativesSummaries(opts: { from: string; to: string }): {
+    marketRows: number;
+    participantRows: number;
+  } {
+    const marketRows = this.computeDerivativesMarketSummaries(opts.from, opts.to);
+    const participantRows = this.computeDerivativesParticipantSummaries(opts.from, opts.to);
+    return { marketRows, participantRows };
+  }
+
+  private computeDerivativesMarketSummaries(from: string, to: string): number {
+    interface FutRow {
+      trade_date: string;
+      underlying: string;
+      expiry_date: string;
+      contract_month: string;
+      close: number | null;
+      open_interest: number | null;
+      oi_change: number | null;
+      basis_points: number | null;
+      basis_pct: number | null;
+    }
+    const sel = this.db.prepare(
+      `SELECT trade_date, underlying, expiry_date, contract_month, close,
+              open_interest, oi_change, basis_points, basis_pct
+       FROM derivatives_futures_daily
+       WHERE trade_date BETWEEN ? AND ?
+       ORDER BY trade_date ASC`,
+    );
+    const rows = sel.all([from, to]) as unknown as FutRow[];
+    sel.finalize();
+    if (rows.length === 0) return 0;
+
+    const groups = new Map<string, FutRow[]>();
+    for (const r of rows) {
+      const key = `${r.trade_date}|${r.underlying}`;
+      const list = groups.get(key);
+      if (list) list.push(r);
+      else groups.set(key, [r]);
+    }
+
+    const prevStmt = this.db.prepare(
+      `SELECT close FROM derivatives_futures_daily
+       WHERE underlying = ? AND expiry_date = ? AND trade_date < ?
+       ORDER BY trade_date DESC LIMIT 1`,
+    );
+    // Upsert of the FUTURES columns only: INSERT OR REPLACE would rewrite the
+    // whole row and null out option columns the options pass already wrote
+    // (pinned by the "preserves option columns" store test).
+    const ins = this.db.prepare(
+      `INSERT INTO derivatives_market_summary_daily
+         (trade_date, underlying, futures_price_change_pct, futures_oi_change_pct,
+          futures_positioning_state, positioning_state_basis, futures_basis_points,
+          futures_basis_pct, days_to_expiry, expiry_week, rollover_pct)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (trade_date, underlying) DO UPDATE SET
+         futures_price_change_pct = excluded.futures_price_change_pct,
+         futures_oi_change_pct = excluded.futures_oi_change_pct,
+         futures_positioning_state = excluded.futures_positioning_state,
+         positioning_state_basis = excluded.positioning_state_basis,
+         futures_basis_points = excluded.futures_basis_points,
+         futures_basis_pct = excluded.futures_basis_pct,
+         days_to_expiry = excluded.days_to_expiry,
+         expiry_week = excluded.expiry_week,
+         rollover_pct = excluded.rollover_pct`,
+    );
+    // Previous OI reconstructed from the row itself: prev = open_interest − oi_change.
+    const oiChangePct = (oi: number | null, chg: number | null): number | null => {
+      if (oi === null || chg === null) return null;
+      const prevOi = oi - chg;
+      return prevOi > 0 ? (chg / prevOi) * 100 : null;
+    };
+    let count = 0;
+    try {
+      this.tx(() => {
+        for (const group of groups.values()) {
+          const near = group.find((r) => r.contract_month === 'near');
+          if (!near) continue;
+          const date = near.trade_date;
+          const underlying = near.underlying;
+          const next = group.find((r) => r.contract_month === 'next');
+
+          // Price change vs the previous trading date of the SAME expiry, so a roll
+          // never compares two different contracts.
+          const prev = prevStmt.get([underlying, near.expiry_date, date]) as {
+            close: number;
+          } | null;
+          const priceChangePct =
+            prev !== null && prev.close > 0 && near.close !== null
+              ? ((near.close - prev.close) / prev.close) * 100
+              : null;
+
+          const dte = daysToExpiry(date, near.expiry_date);
+          const expiryWeek = dte <= EXPIRY_WEEK_MAX_DAYS ? 1 : 0;
+
+          // The stored column is always the near-only figure; the expiry-week rule
+          // only changes what classification sees (combined near+next delta over the
+          // combined previous OI).
+          const nearOiPct = oiChangePct(near.open_interest, near.oi_change);
+          let basis: 'single' | 'combined' = 'single';
+          let classifyOiPct = nearOiPct;
+          if (
+            expiryWeek === 1 &&
+            next !== undefined &&
+            next.open_interest !== null &&
+            next.oi_change !== null &&
+            near.open_interest !== null &&
+            near.oi_change !== null
+          ) {
+            basis = 'combined';
+            const delta = near.oi_change + next.oi_change;
+            const prevOi =
+              near.open_interest - near.oi_change + (next.open_interest - next.oi_change);
+            classifyOiPct = prevOi > 0 ? (delta / prevOi) * 100 : null;
+          }
+          const state = classifyPositioning({ priceChangePct, oiDeltaPct: classifyOiPct });
+
+          // Rollover tracking (Phase 3 item 2a): near-contract OI as a share of
+          // the day's total OI across expiries. DB-reproducible — both sides
+          // come from this group's stored rows. NULL when the near OI is NULL
+          // or the total is 0/NULL.
+          let rolloverPct: number | null = null;
+          if (near.open_interest !== null) {
+            const totalOi = group.reduce<number>((acc, r) => acc + (r.open_interest ?? 0), 0);
+            rolloverPct = totalOi > 0 ? (near.open_interest / totalOi) * 100 : null;
+          }
+
+          // Phase 2 option columns and notes are untouched: NULL on a fresh
+          // row, preserved on an existing one (the options pass owns them).
+          ins.run([
+            date,
+            underlying,
+            priceChangePct,
+            nearOiPct,
+            state,
+            basis,
+            near.basis_points,
+            near.basis_pct,
+            dte,
+            expiryWeek,
+            rolloverPct,
+          ]);
+          count++;
+        }
+      });
+    } finally {
+      prevStmt.finalize();
+      ins.finalize();
+    }
+    return count;
+  }
+
+  private computeDerivativesParticipantSummaries(from: string, to: string): number {
+    // All participant trade dates, ascending — chg_1d/5d/20d step back N TRADING rows,
+    // and the 1y percentile window is the trailing ≤252 of these dates.
+    const dSel = this.db.prepare(
+      'SELECT DISTINCT trade_date AS d FROM derivatives_participant_oi_daily ORDER BY trade_date ASC',
+    );
+    const allDates = (dSel.all() as Array<{ d: string }>).map((r) => r.d);
+    dSel.finalize();
+    if (allDates.length === 0) return 0;
+
+    interface NetRow {
+      trade_date: string;
+      participant_type: string;
+      instrument_bucket: string;
+      net_contracts: number | null;
+      long_short_ratio: number | null;
+    }
+    const nSel = this.db.prepare(
+      `SELECT trade_date, participant_type, instrument_bucket, net_contracts, long_short_ratio
+       FROM derivatives_participant_oi_daily
+       WHERE instrument_bucket IN ('INDEX_FUTURES', 'INDEX_CALLS', 'INDEX_PUTS')`,
+    );
+    const netRows = nSel.all() as unknown as NetRow[];
+    nSel.finalize();
+    const byKey = new Map<string, NetRow>();
+    for (const r of netRows) {
+      byKey.set(`${r.trade_date}|${r.participant_type}|${r.instrument_bucket}`, r);
+    }
+    const netOf = (date: string, type: string, bucket: string): number | null =>
+      byKey.get(`${date}|${type}|${bucket}`)?.net_contracts ?? null;
+
+    // NIFTY near-contract lot size and spot per futures trade date, for the
+    // notional proxy. Ascending, consumed with a moving pointer below.
+    const fSel = this.db.prepare(
+      `SELECT trade_date, lot_size, spot_close FROM derivatives_futures_daily
+       WHERE underlying = 'NIFTY' AND contract_month = 'near'
+       ORDER BY trade_date ASC`,
+    );
+    const niftyNear = fSel.all() as unknown as Array<{
+      trade_date: string;
+      lot_size: number | null;
+      spot_close: number | null;
+    }>;
+    fSel.finalize();
+
+    // fii_net_notional_cr for EVERY participant date in one ascending pass — a
+    // lot-size-normalized proxy (plan Principle 8): net contracts × the NIFTY
+    // near-contract lot size × NIFTY spot close at the most recent futures trade
+    // date ≤ that day, in ₹ crore (÷ 1e7). Comparing raw contract counts across a
+    // SEBI lot-size revision breaks silently; this proxy does not.
+    const notionalByDate = new Map<string, number | null>();
+    let p = 0;
+    let lot: number | null = null;
+    let spot: number | null = null;
+    for (const d of allDates) {
+      while (p < niftyNear.length) {
+        const f = niftyNear[p];
+        if (!f || f.trade_date > d) break;
+        lot = f.lot_size;
+        spot = f.spot_close;
+        p++;
+      }
+      const net = netOf(d, 'FII', 'INDEX_FUTURES');
+      notionalByDate.set(
+        d,
+        net !== null && lot !== null && spot !== null ? (net * lot * spot) / 1e7 : null,
+      );
+    }
+
+    // That date's NIFTY futures positioning state (market summaries computed first).
+    const sSel = this.db.prepare(
+      `SELECT trade_date, futures_positioning_state AS state
+       FROM derivatives_market_summary_daily WHERE underlying = 'NIFTY'`,
+    );
+    const stateByDate = new Map(
+      (sSel.all() as Array<{ trade_date: string; state: string | null }>).map((r) => [
+        r.trade_date,
+        r.state,
+      ]),
+    );
+    sSel.finalize();
+
+    const ins = this.db.prepare(
+      `INSERT OR REPLACE INTO derivatives_participant_summary_daily
+         (trade_date, fii_index_fut_net, fii_index_fut_ls_ratio, fii_index_fut_net_chg_1d,
+          fii_index_fut_net_chg_5d, fii_index_fut_net_chg_20d, fii_net_notional_cr,
+          fii_net_exposure_pctile_1y, fii_net_exposure_pctile_2y, fii_index_opt_net_calls,
+          fii_index_opt_net_puts, client_index_fut_net, pro_index_fut_net, positioning_bias,
+          squeeze_risk, confidence)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    let count = 0;
+    try {
+      this.tx(() => {
+        for (let i = 0; i < allDates.length; i++) {
+          const date = allDates[i];
+          if (date === undefined || date < from || date > to) continue;
+          const fii = byKey.get(`${date}|FII|INDEX_FUTURES`);
+          const net = fii?.net_contracts ?? null;
+
+          const chg = (back: number): number | null => {
+            if (net === null || i < back) return null;
+            const ref = allDates[i - back];
+            const refNet = ref === undefined ? null : netOf(ref, 'FII', 'INDEX_FUTURES');
+            return refNet === null ? null : net - refNet;
+          };
+          const chg1d = chg(1);
+          const chg5d = chg(5);
+          const chg20d = chg(20);
+
+          const notional = notionalByDate.get(date) ?? null;
+          let pctile: number | null = null;
+          let pctile2y: number | null = null;
+          if (notional !== null) {
+            const windowOf = (span: number): number[] =>
+              allDates
+                .slice(Math.max(0, i - (span - 1)), i + 1)
+                .map((d) => notionalByDate.get(d))
+                .filter((v): v is number => v !== null && v !== undefined);
+            pctile = percentileRank(windowOf(SUMMARY_PCTILE_1Y_WINDOW), notional);
+            // 2-year extension (Phase 3 item 1): same notional series, wider
+            // window, higher floor — silent until ~400 sessions of history.
+            pctile2y = percentileRank(
+              windowOf(FII_PCTILE_2Y_WINDOW),
+              notional,
+              FII_PCTILE_2Y_MIN_OBSERVATIONS,
+            );
+          }
+
+          let bias: 'supportive' | 'neutral' | 'opposed' = 'neutral';
+          if (chg5d !== null) {
+            if (chg5d > 0 && (chg20d === null || chg20d >= 0)) bias = 'supportive';
+            else if (chg5d < 0 && (chg20d === null || chg20d <= 0)) bias = 'opposed';
+          }
+
+          const niftyState = stateByDate.get(date) ?? null;
+          let squeeze: 'none' | 'short_squeeze' | 'long_squeeze' = 'none';
+          if (pctile !== null && pctile <= 10 && niftyState === 'short_covering') {
+            squeeze = 'short_squeeze';
+          } else if (pctile !== null && pctile >= 90 && niftyState === 'long_unwinding') {
+            squeeze = 'long_squeeze';
+          }
+
+          const confidence =
+            chg5d !== null && chg20d !== null && Math.sign(chg5d) === Math.sign(chg20d)
+              ? 'high'
+              : 'low';
+
+          ins.run([
+            date,
+            net,
+            fii?.long_short_ratio ?? null,
+            chg1d,
+            chg5d,
+            chg20d,
+            notional,
+            pctile,
+            pctile2y,
+            netOf(date, 'FII', 'INDEX_CALLS'),
+            netOf(date, 'FII', 'INDEX_PUTS'),
+            netOf(date, 'CLIENT', 'INDEX_FUTURES'),
+            netOf(date, 'PRO', 'INDEX_FUTURES'),
+            bias,
+            squeeze,
+            confidence,
+          ]);
+          count++;
+        }
+      });
+    } finally {
+      ins.finalize();
+    }
+    return count;
+  }
+
+  /**
+   * Catch-up sync for both derivatives sources, each independent: from the day after
+   * its last ingested trade_date (≈2 years back on an empty table) through today,
+   * weekdays only. A 404 is a holiday (recorded, loop continues); a fetch that throws
+   * (NseArchiveError after retries, or a malformed file) stops that source's loop and
+   * surfaces the date — the gap is loud, never silent. Summaries are recomputed from
+   * the earliest newly-ingested date. Returns data; the CLI prints (Lane C).
+   *
+   * `recompute: true` is the plan's governance promise that derived tables are
+   * reproducible: after the normal catch-up, (a) the futures + participant
+   * summary passes rerun over the FULL stored date range (so columns added
+   * after a backfill — rollover_pct was the first — populate historically),
+   * (b) the options pass reruns for EVERY stored futures date from the cached
+   * raw files, re-upserting retained rows (refreshing implied_volatility) and
+   * rewriting the option summary columns, and (c) the percentile pass reruns
+   * over the full range. Raw tables are never touched by it.
+   */
+  async syncDerivatives(
+    opts: { from?: string; to?: string; recompute?: boolean } = {},
+  ): Promise<DerivativesSyncResult> {
+    const end = opts.to ?? todayUtc();
+    const startFor = (table: string): string => {
+      if (opts.from) return opts.from;
+      const s = this.db.prepare(`SELECT MAX(trade_date) AS d FROM ${table}`);
+      const last = (s.get() as { d: string | null }).d;
+      s.finalize();
+      return last !== null ? addDays(last, 1) : addDays(todayUtc(), -DERIVATIVES_BACKFILL_DAYS);
+    };
+    const existingDates = (table: string, fromDate: string): Set<string> => {
+      const s = this.db.prepare(
+        `SELECT DISTINCT trade_date AS d FROM ${table} WHERE trade_date BETWEEN ? AND ?`,
+      );
+      const have = new Set((s.all([fromDate, end]) as Array<{ d: string }>).map((r) => r.d));
+      s.finalize();
+      return have;
+    };
+    const ingestedDates: string[] = [];
+    const syncSource = async (
+      table: string,
+      ingestDay: (date: string) => Promise<boolean | null>,
+    ): Promise<DerivativesSyncSourceResult> => {
+      const result: DerivativesSyncSourceResult = { daysIngested: 0, daysMissing: 0 };
+      const start = startFor(table);
+      if (start > end) return result;
+      const have = existingDates(table, start);
+      for (const date of weekdaysBetween(start, end)) {
+        if (have.has(date)) continue;
+        let got: boolean | null;
+        try {
+          got = await ingestDay(date);
+        } catch (err) {
+          result.stoppedAt = date;
+          result.stopReason = err instanceof Error ? err.message : String(err);
+          break;
+        }
+        if (got === null) {
+          result.daysMissing++;
+          continue;
+        }
+        result.daysIngested++;
+        ingestedDates.push(date);
+      }
+      return result;
+    };
+
+    const futures = await syncSource('derivatives_futures_daily', async (date) => {
+      const got = await fetchFoBhavcopy(date, this.foCacheDir());
+      if (got === null) return null;
+      this.upsertDerivativesFutures(got.data);
+      return true;
+    });
+    const participantOi = await syncSource('derivatives_participant_oi_daily', async (date) => {
+      const got = await fetchParticipantOi(date, this.participantOiCacheDir());
+      if (got === null) return null;
+      this.upsertParticipantOi(got.data);
+      return true;
+    });
+
+    // The summary window: normally [earliest newly-ingested date, end]; on a
+    // recompute, the FULL stored range, so later-added derived columns backfill.
+    const recomputeFrom = opts.recompute === true ? this.earliestDerivativesDate() : null;
+    let summaries = { marketRows: 0, participantRows: 0 };
+    if (recomputeFrom !== null) {
+      summaries = this.computeDerivativesSummaries({ from: recomputeFrom, to: end });
+    } else if (ingestedDates.length > 0) {
+      const earliest = ingestedDates.reduce((m, d) => (d < m ? d : m));
+      summaries = this.computeDerivativesSummaries({ from: earliest, to: end });
+    }
+
+    const { result: options, processedDates } = await this.syncDerivativesOptions(
+      opts.recompute === true,
+    );
+
+    // Third pass (Phase 3 item 1): the atm_iv / pcr_oi_all percentiles rank
+    // STORED summary option columns, which land in the options pass above —
+    // so this must run after it. Affected window = union of raw-ingested and
+    // option-processed dates (full range on a recompute), deliberately
+    // generous: recomputing a trailing percentile for extra dates is cheap
+    // and idempotent.
+    const affected = [...ingestedDates, ...processedDates];
+    if (recomputeFrom !== null) {
+      this.computeDerivativesPercentiles(recomputeFrom, end);
+    } else if (affected.length > 0) {
+      const earliest = affected.reduce((m, d) => (d < m ? d : m));
+      this.computeDerivativesPercentiles(earliest, end);
+    }
+
+    return { futures, participantOi, summaries, options };
+  }
+
+  /** Earliest trade_date across both raw derivatives tables; null when both are empty. */
+  private earliestDerivativesDate(): string | null {
+    const s = this.db.prepare(
+      `SELECT MIN(d) AS d FROM (
+         SELECT MIN(trade_date) AS d FROM derivatives_futures_daily
+         UNION ALL
+         SELECT MIN(trade_date) AS d FROM derivatives_participant_oi_daily
+       )`,
+    );
+    const first = (s.get() as { d: string | null }).d;
+    s.finalize();
+    return first;
+  }
+
+  /**
+   * Recompute atm_iv_pctile_1y and pcr_oi_all_pctile_1y for every market-summary
+   * row in [from, to], per underlying, ascending: each value's rank within its
+   * trailing ≤252 stored observations (window includes the current one,
+   * non-null values only, minimum 60 — percentileRank's default). Idempotent;
+   * a NULL current value stores a NULL percentile.
+   */
+  private computeDerivativesPercentiles(from: string, to: string): number {
+    interface SummaryRow {
+      trade_date: string;
+      underlying: string;
+      atm_iv: number | null;
+      pcr_oi_all: number | null;
+    }
+    const sel = this.db.prepare(
+      `SELECT trade_date, underlying, atm_iv, pcr_oi_all
+       FROM derivatives_market_summary_daily
+       WHERE trade_date <= ? ORDER BY trade_date ASC`,
+    );
+    const rows = sel.all([to]) as unknown as SummaryRow[];
+    sel.finalize();
+    if (rows.length === 0) return 0;
+
+    const byUnderlying = new Map<string, SummaryRow[]>();
+    for (const r of rows) {
+      const list = byUnderlying.get(r.underlying);
+      if (list) list.push(r);
+      else byUnderlying.set(r.underlying, [r]);
+    }
+
+    const upd = this.db.prepare(
+      `UPDATE derivatives_market_summary_daily
+       SET atm_iv_pctile_1y = ?, pcr_oi_all_pctile_1y = ?
+       WHERE trade_date = ? AND underlying = ?`,
+    );
+    let count = 0;
+    try {
+      this.tx(() => {
+        for (const series of byUnderlying.values()) {
+          for (let i = 0; i < series.length; i++) {
+            const row = series[i];
+            if (!row || row.trade_date < from) continue;
+            const trailing = series.slice(Math.max(0, i - (SUMMARY_PCTILE_1Y_WINDOW - 1)), i + 1);
+            const rank = (pick: (r: SummaryRow) => number | null): number | null => {
+              const current = pick(row);
+              if (current === null) return null;
+              const window = trailing
+                .map(pick)
+                .filter((v): v is number => v !== null && v !== undefined);
+              return percentileRank(window, current);
+            };
+            upd.run([
+              rank((r) => r.atm_iv),
+              rank((r) => r.pcr_oi_all),
+              row.trade_date,
+              row.underlying,
+            ]);
+            count++;
+          }
+        }
+      });
+    } finally {
+      upd.finalize();
+    }
+    return count;
+  }
+
+  /**
+   * Phase 2 options pass: every distinct futures trade_date still missing
+   * option rows for either underlying gets its chain (re)built from the SAME
+   * raw file the futures pass fetched — a cache hit, so the historical
+   * backfill re-parses local files with no network. Per date: parse the full
+   * IDO chain, retain + store the near subset (upsertDerivativesOptions), and
+   * write each underlying's option summary from the FULL in-memory chain.
+   * Ascending date order so atm_iv_change always finds the prior day's value.
+   * A throw stops the pass loudly, mirroring the raw sources. Also returns the
+   * processed dates so syncDerivatives can scope the percentile pass.
+   *
+   * `all: true` (the recompute path) processes EVERY stored futures date, not
+   * just dates missing option rows: retained rows are re-upserted (refreshing
+   * implied_volatility under the current formula) and the option summary
+   * columns rewritten from the re-parsed full chain.
+   */
+  private async syncDerivativesOptions(all = false): Promise<{
+    result: DerivativesSyncOptionsResult;
+    processedDates: string[];
+  }> {
+    const options: DerivativesSyncOptionsResult = { daysProcessed: 0 };
+    const processedDates: string[] = [];
+    const sel = this.db.prepare(
+      all
+        ? 'SELECT DISTINCT trade_date AS d FROM derivatives_futures_daily ORDER BY trade_date ASC'
+        : `SELECT DISTINCT trade_date AS d FROM derivatives_futures_daily
+           WHERE trade_date NOT IN (
+             SELECT trade_date FROM derivatives_options_daily WHERE underlying = 'NIFTY'
+             INTERSECT
+             SELECT trade_date FROM derivatives_options_daily WHERE underlying = 'BANKNIFTY'
+           )
+           ORDER BY trade_date ASC`,
+    );
+    const pending = (sel.all() as Array<{ d: string }>).map((r) => r.d);
+    sel.finalize();
+
+    for (const date of pending) {
+      try {
+        const got = await fetchFoBhavcopy(date, this.foCacheDir());
+        if (got === null) continue; // raw file gone AND now 404 — nothing to parse
+        const chain = parseFoOptions(got.csv, date);
+        this.upsertDerivativesOptions(chain);
+        for (const underlying of Object.keys(DERIVATIVES_SPOT_SYMBOLS)) {
+          const rows = chain.filter((r) => r.underlying === underlying);
+          const first = rows[0];
+          if (!first) continue;
+          const summary = computeOptionSummary(rows, {
+            spot: this.derivativesSpot(date, underlying, first.underlyingPrice),
+            futuresSettlementByExpiry: this.futuresSettlementByExpiry(date, underlying),
+            tradeDate: date,
+          });
+          this.updateOptionSummaryColumns(date, underlying, summary);
+        }
+        options.daysProcessed++;
+        processedDates.push(date);
+      } catch (err) {
+        options.stoppedAt = date;
+        options.stopReason = err instanceof Error ? err.message : String(err);
+        break;
+      }
+    }
+    return { result: options, processedDates };
+  }
+
+  /** Structured derivatives read (Lane C): latest `days` summary rows + near contracts. */
+  getDerivativesRead(opts: { days?: number } = {}): DerivativesRead {
+    const days = opts.days ?? 10;
+
+    const uSel = this.db.prepare(
+      'SELECT DISTINCT underlying AS u FROM derivatives_market_summary_daily ORDER BY underlying ASC',
+    );
+    const underlyings = (uSel.all() as Array<{ u: string }>).map((r) => r.u);
+    uSel.finalize();
+    const marketSummary: DerivativesMarketSummaryDbRow[] = [];
+    const mSel = this.db.prepare(
+      `SELECT * FROM (
+         SELECT * FROM derivatives_market_summary_daily
+         WHERE underlying = ? ORDER BY trade_date DESC LIMIT ?
+       ) ORDER BY trade_date ASC`,
+    );
+    for (const u of underlyings) {
+      marketSummary.push(...(mSel.all([u, days]) as unknown as DerivativesMarketSummaryDbRow[]));
+    }
+    mSel.finalize();
+
+    const pSel = this.db.prepare(
+      `SELECT * FROM (
+         SELECT * FROM derivatives_participant_summary_daily ORDER BY trade_date DESC LIMIT ?
+       ) ORDER BY trade_date ASC`,
+    );
+    const participantSummary = pSel.all([days]) as unknown as DerivativesParticipantSummaryDbRow[];
+    pSel.finalize();
+
+    const latestSel = this.db.prepare('SELECT MAX(trade_date) AS d FROM derivatives_futures_daily');
+    const latest = (latestSel.get() as { d: string | null }).d;
+    latestSel.finalize();
+    let latestFutures: DerivativesFuturesDbRow[] = [];
+    if (latest !== null) {
+      const fSel = this.db.prepare(
+        `SELECT * FROM derivatives_futures_daily
+         WHERE trade_date = ? AND contract_month = 'near' ORDER BY underlying ASC`,
+      );
+      latestFutures = fSel.all([latest]) as unknown as DerivativesFuturesDbRow[];
+      fSel.finalize();
+    }
+
+    // Divergence flags (Phase 3 item 4), computed on read at the latest
+    // summary date — never stored (derived tables stay reproducible; these
+    // read across ohlcv_daily and market_state_daily too).
+    const asOfCandidates = [
+      marketSummary.at(-1)?.trade_date,
+      participantSummary.at(-1)?.trade_date,
+    ].filter((d): d is string => d !== undefined);
+    const divergences =
+      asOfCandidates.length > 0
+        ? this.positioningDivergences(asOfCandidates.reduce((m, d) => (d > m ? d : m)))
+        : [];
+
+    return { marketSummary, participantSummary, latestFutures, divergences };
+  }
+
+  /**
+   * Assemble detectPositioningDivergences inputs as of `asOf`: the latest
+   * NIFTY market-summary and participant-summary rows at or before it, the
+   * ^NSEI 5-session close change from ohlcv_daily, and breadth/VIX now vs 5
+   * sessions ago from market_state_daily. Missing series leave their inputs
+   * null, which skips the rules that need them.
+   */
+  private positioningDivergences(asOf: string): string[] {
+    const nSel = this.db.prepare(
+      `SELECT futures_positioning_state, put_unwinding_below_spot
+       FROM derivatives_market_summary_daily
+       WHERE underlying = 'NIFTY' AND trade_date <= ?
+       ORDER BY trade_date DESC LIMIT 1`,
+    );
+    const nifty = nSel.get([asOf]) as {
+      futures_positioning_state: string | null;
+      put_unwinding_below_spot: number | null;
+    } | null;
+    nSel.finalize();
+
+    const pSel = this.db.prepare(
+      `SELECT fii_index_fut_net_chg_5d, fii_net_exposure_pctile_1y, client_index_fut_net
+       FROM derivatives_participant_summary_daily
+       WHERE trade_date <= ? ORDER BY trade_date DESC LIMIT 1`,
+    );
+    const part = pSel.get([asOf]) as {
+      fii_index_fut_net_chg_5d: number | null;
+      fii_net_exposure_pctile_1y: number | null;
+      client_index_fut_net: number | null;
+    } | null;
+    pSel.finalize();
+
+    // ^NSEI close now vs 5 trading sessions earlier (6 rows), at or before asOf.
+    const cSel = this.db.prepare(
+      `SELECT close FROM (
+         SELECT date, close FROM ohlcv_daily
+         WHERE symbol = '^NSEI' AND date <= ? ORDER BY date DESC LIMIT 6
+       ) ORDER BY date ASC`,
+    );
+    const closes = (cSel.all([asOf]) as Array<{ close: number | null }>).map((r) => r.close);
+    cSel.finalize();
+    const spotNow = closes.at(-1) ?? null;
+    const spot5dAgo = closes.length >= 6 ? (closes[0] ?? null) : null;
+    const spot5dChangePct =
+      spotNow !== null && spot5dAgo !== null && spot5dAgo > 0
+        ? ((spotNow - spot5dAgo) / spot5dAgo) * 100
+        : null;
+
+    const mSel = this.db.prepare(
+      `SELECT ad_ratio, pct_above_50ma, india_vix FROM (
+         SELECT date, ad_ratio, pct_above_50ma, india_vix FROM market_state_daily
+         WHERE date <= ? ORDER BY date DESC LIMIT 6
+       ) ORDER BY date ASC`,
+    );
+    const stateRows = mSel.all([asOf]) as Array<{
+      ad_ratio: number | null;
+      pct_above_50ma: number | null;
+      india_vix: number | null;
+    }>;
+    mSel.finalize();
+    const stateNow = stateRows.at(-1);
+    const state5dAgo = stateRows.length >= 6 ? stateRows[0] : undefined;
+
+    return detectPositioningDivergences({
+      spot5dChangePct,
+      fiiNetChg5d: part?.fii_index_fut_net_chg_5d ?? null,
+      fiiPctile1y: part?.fii_net_exposure_pctile_1y ?? null,
+      niftyPositioningState: nifty?.futures_positioning_state ?? null,
+      breadth: {
+        adRatio: stateNow?.ad_ratio ?? null,
+        pctAbove50maNow: stateNow?.pct_above_50ma ?? null,
+        pctAbove50ma5dAgo: state5dAgo?.pct_above_50ma ?? null,
+      },
+      vixNow: stateNow?.india_vix ?? null,
+      vix5dAgo: state5dAgo?.india_vix ?? null,
+      putUnwindingBelowSpot: nifty?.put_unwinding_below_spot ?? null,
+      clientNetIndexFut: part?.client_index_fut_net ?? null,
+    });
+  }
+
+  /**
+   * Roll-adjusted continuous near-contract futures series (Phase 3 item 2b).
+   * Walks the near-contract rows chronologically; when the near expiry changes
+   * between consecutive sessions (a roll), all EARLIER closes are back-adjusted
+   * by the ratio new-near close ÷ old-near close on the last shared date (the
+   * standard back-ratio adjustment — both closes come from that prior date,
+   * where the new near already traded as next). `adjustedClose` is for trend/
+   * indicator continuity; `close` is the real print. Sessions with a NULL near
+   * close are skipped; a roll whose anchor closes are missing keeps the flag
+   * but applies no adjustment.
+   */
+  getContinuousFuturesSeries(
+    underlying: 'NIFTY' | 'BANKNIFTY',
+    opts: { days?: number } = {},
+  ): ContinuousFuturesRow[] {
+    const days = Math.min(
+      Math.max(Math.trunc(opts.days ?? CONTINUOUS_SERIES_DEFAULT_DAYS), 1),
+      CONTINUOUS_SERIES_MAX_DAYS,
+    );
+    const sel = this.db.prepare(
+      `SELECT trade_date, expiry_date, contract_month, close, open_interest
+       FROM derivatives_futures_daily WHERE underlying = ? ORDER BY trade_date ASC`,
+    );
+    const rows = sel.all([underlying]) as unknown as Array<{
+      trade_date: string;
+      expiry_date: string;
+      contract_month: string;
+      close: number | null;
+      open_interest: number | null;
+    }>;
+    sel.finalize();
+    if (rows.length === 0) return [];
+
+    // Group by date, preserving ascending order.
+    const dates: string[] = [];
+    const byDate = new Map<string, typeof rows>();
+    for (const r of rows) {
+      const list = byDate.get(r.trade_date);
+      if (list) list.push(r);
+      else {
+        byDate.set(r.trade_date, [r]);
+        dates.push(r.trade_date);
+      }
+    }
+
+    const out: ContinuousFuturesRow[] = [];
+    let prevExpiry: string | null = null;
+    let prevDate: string | null = null;
+    for (const date of dates) {
+      const group = byDate.get(date) ?? [];
+      const near = group.find((r) => r.contract_month === 'near');
+      if (!near || near.close === null) continue;
+
+      let rolled = false;
+      if (prevExpiry !== null && prevDate !== null && near.expiry_date !== prevExpiry) {
+        rolled = true;
+        const prevGroup = byDate.get(prevDate) ?? [];
+        const oldClose = prevGroup.find((r) => r.expiry_date === prevExpiry)?.close ?? null;
+        const newClose = prevGroup.find((r) => r.expiry_date === near.expiry_date)?.close ?? null;
+        if (oldClose !== null && oldClose > 0 && newClose !== null && newClose > 0) {
+          const ratio = newClose / oldClose;
+          for (const earlier of out) earlier.adjustedClose *= ratio;
+        }
+      }
+
+      const withOi = group.filter((r) => r.open_interest !== null);
+      out.push({
+        date,
+        close: near.close,
+        adjustedClose: near.close,
+        expiryDate: near.expiry_date,
+        rolled,
+        totalOi:
+          withOi.length > 0 ? withOi.reduce((acc, r) => acc + (r.open_interest ?? 0), 0) : null,
+      });
+      prevExpiry = near.expiry_date;
+      prevDate = date;
+    }
+
+    return out.slice(-days);
   }
 }

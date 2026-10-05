@@ -21,6 +21,7 @@ Stores historical OHLCV data locally in SQLite (pure WASM — no native compilat
 - **Market & sector state** — breadth metrics, mood score, sector rotation
 - **Backtesting** — historical screen replay with P&L analysis
 - **FII/DII flows** — institutional buy/sell data from NSE
+- **Derivatives positioning** — NIFTY/BANKNIFTY futures price–OI positioning states, FII/participant open-interest summaries, options context (PCR, computed ATM IV, OI walls, max pain), roll-adjusted continuous futures and mechanical divergence flags, all from official NSE EOD reports
 - **Corporate actions** — dividends, splits, bonus
 - **Bulk/block deals** — large institutional trades
 - **Ethos tools** — exposes `createNseMarketDataTools()` returning `Tool[]` for agent integration
@@ -256,6 +257,7 @@ node dist/cli.js fetch-corporate-actions --symbol RELIANCE.NS
 | `fetch-fii-dii [--date DATE] [--days N]` | Fetch FII/DII institutional flows |
 | `fetch-corporate-actions --symbol SYM [--from DATE] [--to DATE]` | Fetch dividends, splits, bonus |
 | `fetch-bulk-block [--date DATE]` | Fetch bulk and block deals |
+| `sync-derivatives [--from DATE] [--to DATE]` | Catch-up sync of NIFTY/BANKNIFTY F&O futures, options + participant OI; recomputes positioning summaries and percentiles |
 
 ### Maintenance
 
@@ -348,6 +350,8 @@ IMPORTANT: Do NOT run scans or analysis until indicators are computed.
 | `nse_market_indicators` | Get technical indicators for a symbol |
 | `nse_watchdog` | Alert condition checker with cooldown |
 | `nse_compute_indicators` | Compute/refresh all indicators |
+| `nse_sync_derivatives` | Sync NIFTY/BANKNIFTY F&O futures, options + participant OI and recompute positioning summaries |
+| `nse_get_derivatives` | Derivatives positioning read: futures state, options context, FII net + percentiles, retail contrarian line, divergence flags; `series_days` appends a roll-adjusted continuous futures series |
 
 #### `nse_market_query` — ad-hoc SQL
 

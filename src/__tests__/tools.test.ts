@@ -6,9 +6,9 @@ import { createNseMarketDataTools, MARKET_QUERY_DESCRIPTION } from '../tools';
 const { Database } = _pkg;
 
 describe('createNseMarketDataTools()', () => {
-  it('returns 28 tools', () => {
+  it('returns 30 tools', () => {
     const tools = createNseMarketDataTools();
-    expect(tools).toHaveLength(28);
+    expect(tools).toHaveLength(30);
   });
 
   it('all tools have required fields', () => {
@@ -45,6 +45,8 @@ describe('createNseMarketDataTools()', () => {
     expect(names).toContain('nse_get_quote');
     expect(names).toContain('nse_get_index');
     expect(names).toContain('nse_get_fii_dii');
+    expect(names).toContain('nse_sync_derivatives');
+    expect(names).toContain('nse_get_derivatives');
     expect(names).toContain('nse_get_corporate_actions');
     expect(names).toContain('nse_get_bulk_block');
     expect(names).toContain('nse_get_gift_nifty');
